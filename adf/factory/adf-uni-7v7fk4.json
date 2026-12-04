@@ -1,0 +1,16 @@
+{
+	"name": "adf-uni-7v7fk4",
+	"properties": {
+		"trustModeClaimForMi": {
+			"value": "Disabled",
+			"editable": true,
+			"isExplicitlySet": false
+		}
+	},
+	"location": "centralindia",
+	"identity": {
+		"type": "SystemAssigned",
+		"principalId": "efedd94d-c6ca-4d25-ab90-2f5cbd166784",
+		"tenantId": "9e9bb3d5-9ca0-454f-b703-10adaf23d895"
+	}
+}
