@@ -77,6 +77,10 @@ resource "azurerm_data_factory" "main" {
     type = "SystemAssigned"
   }
 
+  lifecycle {
+    ignore_changes = [github_configuration]
+  }
+
   tags = local.tags
 }
 
