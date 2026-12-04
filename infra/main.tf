@@ -127,3 +127,9 @@ resource "azurerm_role_assignment" "lake_writer_me" {
   role_definition_name = "Storage Blob Data Contributor"
   principal_id         = data.azurerm_client_config.current.object_id
 }
+
+resource "azurerm_role_assignment" "adf_dbx_contributor" {
+  scope                = azurerm_databricks_workspace.main.id
+  role_definition_name = "Contributor"
+  principal_id         = azurerm_data_factory.main.identity[0].principal_id
+}
