@@ -340,8 +340,11 @@ def build_mart_attendance_eligibility(spark):
         .join(courses, on="course_id", how="inner")
         .join(terms, on="term_id", how="inner"))
 
+    as_of = (gold(spark, "fact_attendance")
+             .agg(F.to_date(F.max("date_key").cast("string"), "yyyyMMdd")).first()[0])
+
     df = (df
-        .withColumn("is_term_complete", F.col("end_date") < F.current_date())
+        .withColumn("is_term_complete", F.col("end_date") < F.lit(as_of))
         .withColumn("eligibility_status",
             F.when(F.col("is_eligible"), "eligible")
              .when(F.col("is_term_complete"), "not_eligible")
@@ -365,7 +368,8 @@ def build_mart_fee_aging(spark):
     as_of = payments.agg(F.to_date(F.max("date_key").cast("string"), "yyyyMMdd")).first()[0]
 
     paid = payments.groupBy("invoice_id").agg(F.sum("amount_collected").alias("amount_paid"))
-    invoices = gold(spark, "fact_fee_invoice").filter(F.col("invoice_status") != "cancelled")
+    invoices = (gold(spark, "fact_fee_invoice")
+                .filter(~F.col("invoice_status").isin("cancelled", "paid")))
 
     df = (invoices
           .join(paid, on="invoice_id", how="left")
