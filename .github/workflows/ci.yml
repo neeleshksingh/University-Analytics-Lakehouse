@@ -1,0 +1,98 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run unit tests
+        run: pytest -q
+
+  terraform:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+
+      - name: Check formatting
+        run: terraform fmt -check -recursive infra
+
+      - name: Init without backend
+        run: terraform -chdir=infra init -backend=false
+
+      - name: Validate configuration
+        run: terraform -chdir=infra validate
+
+  e2e:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: uni
+          POSTGRES_PASSWORD: uni_pass
+          POSTGRES_DB: university
+        ports:
+          - 5434:5432
+        options: >-
+          --health-cmd="pg_isready -U uni -d university"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    env:
+      SOURCE_DB_URL: postgresql+psycopg://uni:uni_pass@localhost:5434/university
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Create source schema
+        run: python -m src.source_db.create_schema
+
+      - name: Seed synthetic source data
+        run: python -m src.generator seed --scale 0.1
+
+      - name: Run lakehouse pipeline (pass 1)
+        run: python -m src.run_pipeline
+
+      - name: Save counts after pass 1
+        run: python -m scripts.ci_counts counts_run1.json
+
+      - name: Run lakehouse pipeline (pass 2)
+        run: python -m src.run_pipeline
+
+      - name: Save counts after pass 2
+        run: python -m scripts.ci_counts counts_run2.json
+
+      - name: Verify pipeline idempotency
+        run: python -m scripts.ci_counts --compare counts_run1.json counts_run2.json

@@ -7,7 +7,7 @@ TRACKED = ["program_id", "status", "city", "state"]   # changes here create a ne
 OPEN_END = "9999-12-31"
 STUDENT_COLUMNS = ["student_sk", "student_id", "roll_no", "full_name", "gender", "admission_year",
                    "program_id", "city", "state", "status",
-                   "valid_from", "valid_to", "is_current", "row_hash"]
+                   "valid_from", "valid_to", "is_current", "row_hash", "is_deleted"]
 
 
 # ---------------------------------------------------------------- helpers
@@ -125,14 +125,17 @@ DIMENSIONS = {
 # ---------------------------------------------------------------- dim_student (SCD Type 2)
 
 def student_snapshot(spark):
-    """Current Silver students + a fingerprint of the tracked columns."""
-    fingerprint = F.concat_ws("||", *[F.coalesce(F.col(c).cast("string"), F.lit("~")) for c in TRACKED])
-    return silver(spark, "student").select(
+    """All Silver students (including soft-deleted) + a fingerprint of the tracked columns."""
+    parts = [F.coalesce(F.col(c).cast("string"), F.lit("~")) for c in TRACKED]
+    parts.append(F.when(F.col("is_deleted"), F.lit("deleted")))
+    fingerprint = F.concat_ws("||", *parts)
+    return storage.read(spark, "silver", "student").select(
         "student_id", "roll_no",
         F.concat_ws(" ", "first_name", "last_name").alias("full_name"),
         "gender", "admission_year", "program_id", "city", "state", "status",
         F.col("updated_at").alias("valid_from"),
         F.sha2(fingerprint, 256).alias("row_hash"),
+        "is_deleted",
     )
 
 
@@ -144,6 +147,14 @@ def with_scd_columns(df):
         .withColumn("is_current", F.lit(True)))
 
 
+def migrate_dim_student(spark):
+    """Idempotently add is_deleted in place so existing SCD2 history is preserved."""
+    if "is_deleted" not in gold(spark, "dim_student").columns:
+        spark.sql(f"ALTER TABLE {storage.sql_table('gold', 'dim_student')} ADD COLUMNS (is_deleted BOOLEAN)")
+    (storage.delta_table(spark, "gold", "dim_student")
+        .update(condition="is_deleted IS NULL", set={"is_deleted": "false"}))
+
+
 def build_dim_student(spark):
     incoming = student_snapshot(spark)
 
@@ -153,8 +164,9 @@ def build_dim_student(spark):
         storage.write(with_scd_columns(first).select(STUDENT_COLUMNS), "gold", "dim_student")
         return
 
-    dim = gold(spark, "dim_student")
-    current = (dim
+    migrate_dim_student(spark)
+
+    current = (gold(spark, "dim_student")
                .filter("is_current")
                .select("student_id", F.col("row_hash").alias("old_hash")))
 
@@ -162,29 +174,15 @@ def build_dim_student(spark):
                .filter(F.col("row_hash") != F.col("old_hash"))
                .drop("old_hash"))
 
-    prior = dim.select("student_id").distinct().withColumn("_had_prior", F.lit(True))
     new = (incoming.join(current, on="student_id", how="left_anti")
-           .join(prior, on="student_id", how="left")
-           .withColumn("valid_from",
-               F.when(F.col("_had_prior").isNull(), F.lit("1900-01-01").cast("timestamp"))
-                .otherwise(F.col("valid_from")))
-           .drop("_had_prior"))
-
-    deleted = (storage.read(spark, "silver", "student")
-               .filter(F.col("is_deleted"))
-               .select("student_id", F.col("updated_at").alias("valid_from"))
-               if storage.exists(spark, "silver", "student")
-               else spark.createDataFrame([], "student_id int, valid_from timestamp"))
-    closed = (deleted
-              .join(current.select("student_id"), on="student_id", how="inner")
-              .withColumn("merge_key", F.col("student_id")))
+           .withColumn("valid_from", F.lit("1900-01-01").cast("timestamp")))
 
     no_key = F.lit(None).cast("int")
-    staged = (with_scd_columns(
+    staged = with_scd_columns(
         changed.withColumn("merge_key", F.col("student_id"))          # copy A: closes the old row
         .unionByName(changed.withColumn("merge_key", no_key))         # copy B: inserted as new version
         .unionByName(new.withColumn("merge_key", no_key))             # brand-new students
-    ).unionByName(closed, allowMissingColumns=True))                  # deleted: closes current row
+    )
 
     (storage.delta_table(spark, "gold", "dim_student").alias("t")
         .merge(staged.alias("s"), "t.student_id = s.merge_key AND t.is_current = true")
@@ -332,11 +330,9 @@ EXCUSED_COUNTS_AS_PRESENT = True
 
 
 def data_as_of(spark):
-    """Latest date across all Gold fact tables."""
-    dfs = [gold(spark, name).select("date_key") for name in FACTS]
-    combined = dfs[0]
-    for df in dfs[1:]:
-        combined = combined.union(df)
+    """Latest date across event-dated Gold facts (attendance and payments)."""
+    combined = (gold(spark, "fact_attendance").select("date_key")
+                .union(gold(spark, "fact_payment").select("date_key")))
     return combined.agg(F.to_date(F.max("date_key").cast("string"), "yyyyMMdd")).first()[0]
 
 
@@ -357,7 +353,7 @@ def build_mart_attendance_eligibility(spark):
         .withColumn("is_eligible", F.col("attendance_pct") >= ELIGIBILITY_THRESHOLD))
 
     students = (gold(spark, "dim_student").filter("is_current")
-                .select("student_id", "roll_no", "full_name", "program_id", "status"))
+                .select("student_id", "roll_no", "full_name", "program_id", "status", "is_deleted"))
     programs = gold(spark, "dim_program").select("program_id", "program_name")
     courses = gold(spark, "dim_course").select("course_id", "course_code", "course_title")
     terms = gold(spark, "dim_term").select("term_id", "term_name", "academic_year", "start_date", "end_date")
@@ -380,6 +376,7 @@ def build_mart_attendance_eligibility(spark):
     return df.select(
         "academic_year", "term_name", "start_date", "program_name", "course_code", "course_title",
         "roll_no", "full_name", F.col("status").alias("student_status"),
+        F.col("is_deleted").alias("student_is_deleted"),
         "sessions_held", "sessions_attended", "sessions_excused",
         "attendance_pct", "is_eligible", "is_term_complete", "eligibility_status",
         "student_id", "offering_id", "course_id", "term_id",
@@ -411,7 +408,7 @@ def build_mart_fee_aging(spark):
     df = df.withColumn("aging_bucket", bucket).withColumn("as_of_date", F.lit(as_of))
 
     students = (gold(spark, "dim_student").filter("is_current")
-                .select("student_id", "roll_no", "full_name", "program_id", "status"))
+                .select("student_id", "roll_no", "full_name", "program_id", "status", "is_deleted"))
     programs = gold(spark, "dim_program").select("program_id", "program_name")
     terms = gold(spark, "dim_term").select("term_id", "term_name", "start_date")
     fees = gold(spark, "dim_fee_component").select("fee_component_id", "fee_name")
@@ -424,7 +421,8 @@ def build_mart_fee_aging(spark):
 
     return df.select(
         "as_of_date", "term_name", "start_date", "program_name", "roll_no", "full_name",
-        F.col("status").alias("student_status"), "fee_name", "invoice_no",
+        F.col("status").alias("student_status"), F.col("is_deleted").alias("student_is_deleted"),
+        "fee_name", "invoice_no",
         "due_date", "amount_due", "amount_paid", "outstanding", "days_overdue", "aging_bucket",
         "invoice_id", "student_id", "term_id", "fee_component_id",
     )

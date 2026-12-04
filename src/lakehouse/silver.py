@@ -58,6 +58,20 @@ def record_batches(spark, table_name, batch_ids):
     storage.write(progress, "ops", "silver_progress")
 
 
+def save_quarantine(spark, quarantine):
+    """Insert bad rows once per (table_name, record_key, rule) so lookback re-reads don't duplicate."""
+    if not storage.exists(spark, "ops", "quarantine"):
+        storage.write(quarantine, "ops", "quarantine")
+        return
+    (storage.delta_table(spark, "ops", "quarantine").alias("t")
+        .merge(
+            quarantine.alias("s"),
+            "t.table_name = s.table_name AND t.record_key = s.record_key AND t.rule = s.rule",
+        )
+        .whenNotMatchedInsertAll()
+        .execute())
+
+
 def prepare(df, key, table_name):
     """Turn raw Bronze rows into clean Silver rows (one per key)."""
     df = latest_rows(df, key)
@@ -116,7 +130,7 @@ def load_table(spark, table):
     changes = changes.drop(*[c for c in changes.columns if c.startswith("_dq_")])
 
     if quarantine is not None:
-        storage.write(quarantine, "ops", "quarantine")
+        save_quarantine(spark, quarantine)
     if results:
         scorecard = (spark.createDataFrame(results, "run_id string, table_name string, rule string, "
                                                     "severity string, rows_checked long, rows_failed long")

@@ -23,6 +23,12 @@ def location(layer, name):
     return f"{LAKE_ROOT}/{layer}/{name}"
 
 
+def sql_table(layer, name):
+    """SQL table identifier for DDL (Unity Catalog table name or delta.`/abs/path`)."""
+    loc = location(layer, name)
+    return loc if on_databricks() else f"delta.`{os.path.abspath(loc)}`"
+
+
 def landing_root():
     """Where the extract's Parquet files are."""
     if on_databricks():
