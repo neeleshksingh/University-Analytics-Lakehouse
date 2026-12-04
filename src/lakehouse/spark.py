@@ -1,4 +1,7 @@
 """Spark session: build one locally, reuse the platform's on Databricks."""
+import os
+import sys
+
 from pyspark.sql import SparkSession
 
 from src.lakehouse import storage
@@ -12,6 +15,7 @@ def get_spark(app_name="lakehouse"):
         spark.conf.set("spark.sql.session.timeZone", TIMEZONE)
         return spark
 
+    os.environ.setdefault("PYSPARK_PYTHON", sys.executable)
     from delta import configure_spark_with_delta_pip          # only needed locally
 
     builder = (

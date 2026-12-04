@@ -153,7 +153,8 @@ def build_dim_student(spark):
         storage.write(with_scd_columns(first).select(STUDENT_COLUMNS), "gold", "dim_student")
         return
 
-    current = (gold(spark, "dim_student")
+    dim = gold(spark, "dim_student")
+    current = (dim
                .filter("is_current")
                .select("student_id", F.col("row_hash").alias("old_hash")))
 
@@ -161,14 +162,29 @@ def build_dim_student(spark):
                .filter(F.col("row_hash") != F.col("old_hash"))
                .drop("old_hash"))
 
-    new = incoming.join(current, on="student_id", how="left_anti")
+    prior = dim.select("student_id").distinct().withColumn("_had_prior", F.lit(True))
+    new = (incoming.join(current, on="student_id", how="left_anti")
+           .join(prior, on="student_id", how="left")
+           .withColumn("valid_from",
+               F.when(F.col("_had_prior").isNull(), F.lit("1900-01-01").cast("timestamp"))
+                .otherwise(F.col("valid_from")))
+           .drop("_had_prior"))
+
+    deleted = (storage.read(spark, "silver", "student")
+               .filter(F.col("is_deleted"))
+               .select("student_id", F.col("updated_at").alias("valid_from"))
+               if storage.exists(spark, "silver", "student")
+               else spark.createDataFrame([], "student_id int, valid_from timestamp"))
+    closed = (deleted
+              .join(current.select("student_id"), on="student_id", how="inner")
+              .withColumn("merge_key", F.col("student_id")))
 
     no_key = F.lit(None).cast("int")
-    staged = with_scd_columns(
+    staged = (with_scd_columns(
         changed.withColumn("merge_key", F.col("student_id"))          # copy A: closes the old row
         .unionByName(changed.withColumn("merge_key", no_key))         # copy B: inserted as new version
         .unionByName(new.withColumn("merge_key", no_key))             # brand-new students
-    )
+    ).unionByName(closed, allowMissingColumns=True))                  # deleted: closes current row
 
     (storage.delta_table(spark, "gold", "dim_student").alias("t")
         .merge(staged.alias("s"), "t.student_id = s.merge_key AND t.is_current = true")
@@ -176,7 +192,10 @@ def build_dim_student(spark):
             "is_current": "false",
             "valid_to": "s.valid_from",
         })
-        .whenNotMatchedInsert(values={c: f"s.{c}" for c in STUDENT_COLUMNS})
+        .whenNotMatchedInsert(
+            condition="s.merge_key IS NULL",
+            values={c: f"s.{c}" for c in STUDENT_COLUMNS},
+        )
         .execute())
 
 
@@ -312,6 +331,15 @@ ELIGIBILITY_THRESHOLD = 75.0
 EXCUSED_COUNTS_AS_PRESENT = True
 
 
+def data_as_of(spark):
+    """Latest date across all Gold fact tables."""
+    dfs = [gold(spark, name).select("date_key") for name in FACTS]
+    combined = dfs[0]
+    for df in dfs[1:]:
+        combined = combined.union(df)
+    return combined.agg(F.to_date(F.max("date_key").cast("string"), "yyyyMMdd")).first()[0]
+
+
 def build_mart_attendance_eligibility(spark):
     """Grain: one row per student per course offering. Below threshold = not eligible for end-term."""
     attended = F.col("is_present") + (F.col("is_excused") if EXCUSED_COUNTS_AS_PRESENT else F.lit(0))
@@ -340,8 +368,7 @@ def build_mart_attendance_eligibility(spark):
         .join(courses, on="course_id", how="inner")
         .join(terms, on="term_id", how="inner"))
 
-    as_of = (gold(spark, "fact_attendance")
-             .agg(F.to_date(F.max("date_key").cast("string"), "yyyyMMdd")).first()[0])
+    as_of = data_as_of(spark)
 
     df = (df
         .withColumn("is_term_complete", F.col("end_date") < F.lit(as_of))
@@ -365,7 +392,7 @@ AGING_BUCKETS = [(0, "not_due"), (30, "1-30"), (60, "31-60"), (90, "61-90")]   #
 def build_mart_fee_aging(spark):
     """Grain: one row per invoice with money still owed, aged as of the latest date in the data."""
     payments = gold(spark, "fact_payment")
-    as_of = payments.agg(F.to_date(F.max("date_key").cast("string"), "yyyyMMdd")).first()[0]
+    as_of = data_as_of(spark)
 
     paid = payments.groupBy("invoice_id").agg(F.sum("amount_collected").alias("amount_paid"))
     invoices = (gold(spark, "fact_fee_invoice")

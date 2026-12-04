@@ -11,7 +11,7 @@ from sqlalchemy import create_engine, func, select
 
 from src.source_db import schema as s
 
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import pandas as pd
@@ -25,6 +25,12 @@ import sys
 
 LAKE = Path("lake/landing")
 CHUNK_ROWS = 200_000
+WATERMARK_LOOKBACK = timedelta(days=1)
+
+
+def incremental_lower_bound(last_watermark, lookback=WATERMARK_LOOKBACK):
+    """Step back from the saved watermark to catch late-committed rows."""
+    return last_watermark - lookback
 
 
 def read_control_rows(conn):
@@ -39,9 +45,11 @@ def build_query(table, control, upper_bound):
     """Step 2: decide which rows to copy for one table."""
     query = select(table)
     if control.load_type == "incremental":
+        # Re-reading ~1 day of rows is safe: Silver dedupes per key and MERGE only updates when updated_at is newer.
         watermark_col = table.c[control.watermark_column]
+        lower_bound = incremental_lower_bound(control.last_watermark, WATERMARK_LOOKBACK)
         query = query.where(
-            watermark_col > control.last_watermark,
+            watermark_col > lower_bound,
             watermark_col <= upper_bound,
         )
 
