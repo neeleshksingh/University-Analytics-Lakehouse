@@ -22,7 +22,7 @@ flowchart LR
         SV --> GD["Gold<br/>star schema + marts"]
         GD --> DASH["Databricks<br/>dashboard"]
 
-        ADF["Data Factory<br/>daily 06:00 IST"] -->|"Job activity<br/>managed identity"| JOB["Databricks job<br/>bronze → silver → gold"]
+        ADF["Data Factory<br/>on demand (schedule paused)"] -->|"Job activity<br/>managed identity"| JOB["Databricks job<br/>bronze → silver → gold"]
         JOB -.runs.-> BR
         KV["Key Vault"]
     end
@@ -50,7 +50,7 @@ flowchart LR
 - An ETL control table in the source database (`etl.ingestion_control`) drives the extract: each table's load type (full or incremental), primary key and last watermark, plus the last run's status and row count.
 - The extract fixes an upper bound first, copies only rows changed since the last watermark, and moves the watermark only after success. It exits non-zero if any table fails, so the orchestrator stops.
 - A **one-day lookback** re-reads recent rows to catch transactions that committed late with an older `updated_at`; Silver's dedupe and `MERGE` make the re-reads harmless.
-- Bronze records which batches it has loaded and skips them on re-run. Re-running the whole pipeline never duplicates data.
+- Bronze records which batches it has loaded and skips them on re-run. Re-runs never duplicate data in Silver or Gold; Bronze keeps re-read rows (from the one-day lookback) as raw history.
 
 **Data quality in Silver**
 
@@ -145,13 +145,13 @@ Databricks → storage credential → access connector (managed identity) → RB
 ```
 
 - External locations for each container
-- Catalog `uni` with schemas `uni_bronze`, `uni_silver`, `uni_gold` and `uni_ops`, each with its managed location in its own container
+- Catalog `uni` with schemas `uni_bronze`, `uni_silver`, `uni_gold` and `uni_ops`, each with its managed location in its own container, plus `uni_raw`, which holds the landing volume
 - An external volume `uni.uni_raw.landing` over the landing container, so the same `/Volumes/...` path works on both platforms
 
 ### Orchestration
 
 - **Databricks job** `uni-medallion`: three serverless tasks (bronze → silver → gold) from one notebook, using `layer` and `catalog` parameters.
-- **ADF pipeline** `pl_uni_medallion`: a Databricks **Job activity** authenticated with ADF's managed identity, with one retry, and a **daily 06:00 IST schedule trigger**.
+- **ADF pipeline** `pl_uni_medallion`: a Databricks **Job activity** authenticated with ADF's managed identity, with one retry. A **daily 06:00 IST schedule trigger** (`tr_daily_0600`) exists but is **paused to save credit**, so the pipeline runs on demand.
 - ADF is connected to this repo via **Git integration**, so the pipeline, trigger and linked service are versioned in `adf/`.
 
 ![Azure job run](docs/images/azure-job-run-success.png)

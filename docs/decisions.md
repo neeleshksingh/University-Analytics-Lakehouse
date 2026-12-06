@@ -51,7 +51,7 @@ Each entry records a decision, why it was made, and what it costs. They are grou
 ### 8. Landing layout and append-only Bronze
 
 **Decision:** The extract writes Parquet to `landing/<table>/ingest_date=…/batch_id=…/`. Bronze appends every batch with lineage columns (`_batch_id`, `_source_file`, `_ingested_at`) and skips batches it has already loaded.
-**Why:** Bronze is the raw, replayable record of what arrived. Tracking loaded batches makes re-runs idempotent: running the pipeline twice never duplicates data.
+**Why:** Bronze is the raw, replayable record of what arrived. Tracking loaded batches makes re-runs idempotent where it matters: running the pipeline twice never duplicates data in Silver or Gold. Bronze is append-only, so it keeps the rows re-read by the one-day lookback as raw history.
 
 ---
 
@@ -120,7 +120,7 @@ Each entry records a decision, why it was made, and what it costs. They are grou
 ### 17. Orchestration: Data Factory triggers a Databricks job
 
 **Decision:** A Databricks job runs bronze → silver → gold as three serverless tasks from one parameterised notebook. A Data Factory pipeline triggers it through a Job activity (managed identity, one retry) on a daily schedule. ADF is connected to the repo via Git integration, and Terraform ignores that one setting (`lifecycle { ignore_changes }`) to avoid drift.
-**Why:** ADF is the standard Azure orchestrator; Databricks does the transformation. The GitHub authorisation step has to happen in the browser, so the Git setting is owned by the portal.
+**Why:** ADF is the standard Azure orchestrator; Databricks does the transformation. The GitHub authorisation step has to happen in the browser, so the Git setting is owned by the portal. The daily schedule is currently paused to save credit, so the pipeline runs on demand.
 **Known gap:** The pipeline references the job by ID, so a recreated job needs the ID updated. Defining the job in code is planned.
 
 ### 18. Continuous integration
