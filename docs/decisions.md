@@ -1,157 +1,129 @@
-1. Why does PySpark need Java? ✅ Right idea. Fuller answer:
+# Design decisions
 
-“Spark’s engine is written in Scala and runs on the JVM. PySpark is only a Python API: my Python code sends instructions to a Java process through a bridge called Py4J, and the JVM does the real work. So Java must be installed wherever PySpark runs locally. On Databricks it’s preinstalled.”
+Each entry records a decision, why it was made, and what it costs. They are grouped by layer.
 
-2. Why Postgres in Docker, but Spark native? We covered this earlier, so here’s the short version to remember:
+---
 
-“Postgres is a service: I start it once and leave it running, and Docker keeps it isolated and easy to reset. Spark code is what I edit and rerun constantly, so running it natively gives faster runs and easier debugging in VS Code. And since production is Databricks, not a container, a Spark container wouldn’t make local development any more realistic.”
+## Source system
 
-Rule of thumb: services in Docker, code you’re actively writing runs natively.
+### 1. Synthetic data with behavioural profiles and a fixed seed
 
-3. .gitignore and .env. ✅ Correct. Add the why:
+**Decision:** Generate a fictional university instead of using any real data. Each student has a hidden profile (for example "consistent" or "at risk") that drives attendance, marks and payment behaviour. The generator uses a fixed random seed (42).
+**Why:** Real student data is private. Profiles make the data behave realistically (correlated attendance, scores and dropouts) instead of being uniform noise. A fixed seed makes every run reproducible, so a wrong number can be regenerated and debugged, and tests are stable.
+**Trade-off:** The patterns are only as realistic as the profiles. Edge cases the generator never produces (for example deleted students) must be covered by unit tests instead.
 
-“Anything pushed to GitHub stays in the Git history forever, even if you delete it later, so a leaked password must be treated as compromised. .env holds secrets and machine-specific settings, so it’s ignored, and .env.example is committed instead to show which settings are needed, without real values.”
+### 2. Seed mode plus delta mode
 
-4. Why 5 files, and what is _delta_log?
+**Decision:** `seed` loads about four years of history (to 30 Sep 2026); `delta` simulates one day at a time (inserts, updates, soft deletes), stamping every change with that day's `updated_at`.
+**Why:** Incremental loading and SCD2 can only be tested if the source actually changes between runs. Delta mode creates those changes.
 
-“Spark splits data into partitions so it can work in parallel, and each partition writes its own file. With local[*], Spark created a partition per CPU core, so even 5 rows became several small files. Too many small files slows reads, which is why Delta has OPTIMIZE to compact them.”
+### 3. Schema defined once in SQLAlchemy
 
-“_delta_log is Delta’s transaction log. Every write adds a numbered JSON file listing which Parquet files were added or removed. Readers use the log to see a consistent version of the table, which gives Delta ACID transactions, MERGE, and time travel. Plain Parquet has no log, so it can’t do any of that.”
+**Decision:** Tables are defined in Python (`src/source_db/schema.py`), and SQLAlchemy generates the DDL.
+**Why:** The same definition creates the schema in PostgreSQL and SQL Server/Azure SQL, which differ in details (`BOOLEAN` vs `BIT`, identity syntax, timestamp types). `create_schema` runs in one transaction, so a failure never leaves a half-built database.
 
-# Experiment
+### 4. Surrogate keys, business keys and soft deletes
 
-- I defined the schema once in SQLAlchemy, so the same code creates it in PostgreSQL locally and Azure SQL in the cloud. SQLAlchemy translates types like Boolean into BOOLEAN or BIT for each database.
+**Decision:** Tables join on integer surrogate keys (`student_id`); human identifiers (`roll_no`) are unique business keys. Rows are never hard-deleted: deleting sets `is_deleted = true` and updates `updated_at`. Every table has an index on `updated_at`.
+**Why:** Business keys can change (a corrected roll number would otherwise mean updating millions of child rows), and integers join faster than strings. Soft deletes matter because a watermark query can only see rows that still exist: a hard delete would be invisible to the pipeline. The `updated_at` index keeps each incremental query proportional to what changed, not to table size.
 
-# why is program_course unique on program_id + course_id, and not on course_id alone?
+### 5. Bulk loading with COPY and streaming
 
-- A course can belong to many programs, so course_id alone isn’t unique. But the same course shouldn’t be added twice to the same program, so the combination program_id + course_id is unique. That’s a composite unique constraint on a many-to-many bridge table: program_course connects programs and courses.
+**Decision:** The seed streams rows into PostgreSQL with `COPY` instead of row-by-row inserts, without building the full dataset in memory.
+**Why:** About 4 million attendance rows load in roughly a minute, using under 300 MB of memory.
 
-# student_id (surrogate key) is a meaningless number generated by the database. roll_no (business key) is the identifier people use.
+---
 
-- We join on student_id because:
+## Ingestion
 
-- Business keys can change. If the university changes its roll-number format, or corrects a wrong one, only the student row changes. Every attendance, exam and fee row still points to the same student_id. With roll_no as the key, you’d have to update millions of child rows.
-- Integers are smaller and faster to join and index than strings like NIT22CSE0041.
-- The business key stays unique (the unique=True on roll_no), so you never lose the human identifier.
+### 6. Watermark-based incremental extract, driven by a control table
 
-# Why is there an index on updated_at in every table?
+**Decision:** `etl.ingestion_control` stores each table's load type (full or incremental), primary key, watermark column and last watermark. For each run the extract fixes an **upper bound** first (the current max `updated_at`), copies rows in `(lower bound, upper bound]`, and only then saves the upper bound as the new watermark. A failed table keeps its old watermark, and the extract exits non-zero.
+**Why:** Fixing the upper bound before copying means rows that change during the copy fall into the next run, so every row lands in exactly one batch. Moving the watermark only after success means a crash causes a re-copy, never a loss.
+**Alternative considered:** Change data capture (as in my banking CDC project). CDC also sees hard deletes, but needs Debezium/Kafka. Watermarks are simpler, standard in Azure Data Factory, and sufficient here because the source uses soft deletes.
 
-- Every incremental run asks for WHERE updated_at > last_watermark. Without an index, the database scans all 5 million attendance rows to find today’s few thousand. The index on updated_at lets it jump straight to the new rows, so each run’s cost depends on how much changed, not how big the table is.
+### 7. A one-day watermark lookback
 
-# What would break in an incremental pipeline if rows were hard-deleted instead of using is_deleted?
+**Decision:** The lower bound is `last_watermark − 1 day`, not `last_watermark`.
+**Why:** A transaction that commits late can carry an `updated_at` older than the saved watermark and would otherwise never be extracted.
+**Trade-off:** Each run re-reads about a day of rows. This is safe because Silver deduplicates and `MERGE` only applies newer versions, and quarantine is merged rather than appended. Rows committed more than a day late are still missed.
 
-- The pipeline only finds rows where updated_at is newer than the watermark. A hard-deleted row no longer exists, so no query can ever return it. The pipeline never learns it’s gone, and the lake keeps showing a student or payment that was deleted in the source. With a soft delete, deleting means setting is_deleted = true and updating updated_at, so the change flows through like any other update, and Silver can mark the row as deleted.
+### 8. Landing layout and append-only Bronze
 
-# Why define the schema in SQLAlchemy instead of writing SQL for each database? Give a concrete example of something that differs.
+**Decision:** The extract writes Parquet to `landing/<table>/ingest_date=…/batch_id=…/`. Bronze appends every batch with lineage columns (`_batch_id`, `_source_file`, `_ingested_at`) and skips batches it has already loaded.
+**Why:** Bronze is the raw, replayable record of what arrived. Tracking loaded batches makes re-runs idempotent: running the pipeline twice never duplicates data.
 
-- PostgreSQL and SQL Server write the same thing differently: a boolean is BOOLEAN in Postgres but BIT in SQL Server, auto-numbering is GENERATED BY DEFAULT AS IDENTITY vs IDENTITY, timestamps are TIMESTAMP vs DATETIME. I defined the schema once in Python, and SQLAlchemy generates the right SQL for each database. The same code creates it locally in Postgres and in Azure SQL.
+---
 
-# Why does create_schema use engine.begin() (a transaction)?
+## Silver
 
-- It’s all or nothing. If table 12 fails, tables 1–11 are rolled back too, so the database is never left half-built. I fix the error and rerun.
+### 9. Deduplicate, then MERGE only newer versions
 
-# You found a bug earlier that only appears on Azure SQL. What was it, and what does it teach about testing?
+**Decision:** Silver keeps the latest row per primary key (with a deterministic tie-breaker), then upserts with `MERGE … WHEN MATCHED AND s.updated_at > t.updated_at`.
+**Why:** At-least-once delivery means duplicates and replays will happen. The `updated_at` guard stops an old or replayed batch from overwriting newer data.
 
-- Testing on one database doesn’t prove it works on another. Postgres is more lenient than SQL Server in places. So the schema has to be created on the real target, Azure SQL, before I trust it. That’s part of Phase 6.
+### 10. Data quality: quarantine bad rows, stop on bad batches
 
+**Decision:** Row-level rules (`warn` / `reject`) send failing rows to an `ops` quarantine table with the rule name; quarantine is merged on (table, key, rule) so re-reads don't duplicate it. Critical batch checks (null keys, duplicate keys, a full-load table shrinking below 50% of its previous size) are logged and then **stop the load before `MERGE`**. A referential check rejects attendance for students not registered in that class. All results go to `dq_results`.
+**Why:** One bad row shouldn't block a batch, but a structurally broken batch must never reach Silver. Logging before raising keeps an audit trail even for failed runs.
+**Known gap:** Attendance that arrives more than a day before its registration stays quarantined; re-checking quarantined rows on later runs is a planned improvement.
 
-# 1. Why fake (synthetic) data is okay
+---
 
-The problem: real university data has real people’s names, phone numbers, marks and fees. You’re not allowed to take it and put it on GitHub.
+## Gold
 
-The solution: we made a fictional university with fake students. But not random fake. Think of it like actors in a film. They aren’t real people, but each one plays a character consistently:
+### 11. Star schema with an SCD Type 2 student dimension
 
-a “good student” character attends ~88% of classes and scores well
-an “at-risk” character attends ~53%, scores lower, and sometimes drops out
+**Decision:** `dim_student` keeps history for tracked attributes (program, status, city, state, and deletion), with `valid_from` / `valid_to` / `is_current` and a surrogate key. A student's first version starts at 1900-01-01. Facts attach the version valid **at the event time** (a point-in-time join).
+**Why:** Reports about past terms must reflect the student's program and status at that time, not today's. Starting first versions at 1900 ensures early facts (for example an invoice issued minutes before the student record) still find a version.
 
-So the data behaves like a real university, even though nobody in it is real.
+### 12. Deletion is a tracked attribute, not a closed row
 
-Say: “Real student data is private, so I generated synthetic data. Each fake student has a hidden profile, so attendance, marks and fee payments follow realistic patterns instead of pure randomness.”
+**Decision:** When a student is soft-deleted, Gold creates a new current version with `is_deleted = true`; re-activation creates another version. Marts expose `student_is_deleted`.
+**Why:** Closing the row (the first approach) left later payments with no version to join to, and deleted students vanished from the marts, including money they still owed. Tracking deletion as an attribute keeps every fact joinable and keeps the history.
+**Migration:** The column was added in place (`ALTER TABLE … ADD COLUMNS`), and the row hash only includes deletion when true, so existing history did not change.
 
-# 2. Why a fixed random seed
+### 13. Marts are computed "as of the data", not as of today
 
-Imagine shuffling a deck of cards. Every shuffle gives a different order. But if you could press a button that always shuffles into exactly the same order, that’s what a seed does.
+**Decision:** One shared as-of date, the latest date across attendance and payments (events dated when they happen), drives both term completion in the eligibility mart and days overdue in the fee aging mart.
+**Why:** Results must depend only on the data, so the same data gives the same answer on any day. Payments continue during term breaks, so finished terms are correctly marked complete. Exam results are excluded because they are dated by the exam's end date, which can be in the future.
 
-seed = 42 means: every time you run the generator, you get exactly the same students, the same marks, the same everything.
+### 14. The invoice status is the system of record for "paid"
 
-Why that matters: if your pipeline shows a weird number today, you can delete everything, regenerate, and the same weird number comes back. You can find the bug. With different random data each time, the problem might vanish and you’d never know why.
+**Decision:** Fee aging excludes invoices whose source status is `paid` or `cancelled`, and computes outstanding amounts from successful payments for the rest.
+**Why:** A payment row that fails data quality is a quality issue to report, not proof that money is still owed. Before this rule, about 449 paid invoices (₹1.14 crore) appeared as outstanding.
+**Known gap:** Partly paid invoices whose payment rows were quarantined can still look too high; flagging them is planned.
 
-Say: “A fixed seed makes the data reproducible. Same seed, identical data, so any bug can be reproduced and tests give the same result every time.”
+---
 
-# 3. How delta mode helps
+## Platform
 
-Seed mode = writing a whole diary of the past four years in one go.
-Delta mode = writing one new page per day.
+### 15. One codebase for local, Databricks Free Edition and Azure
 
-Each new day, a few things change: today’s attendance is added, some fees are paid, a student moves city, a mistake gets corrected. Every changed row is stamped with that day’s date in updated_at.
+**Decision:** All reads and writes go through `src/lakehouse/storage.py`, which maps a (layer, table) pair to a local Delta path or a Unity Catalog table, based on `LAKEHOUSE_TARGET` and `UC_CATALOG`.
+**Why:** Code is developed and tested locally, then runs unchanged on Databricks. The move to Azure needed only a catalog parameter, and row counts were reconciled across environments.
 
-Why we need that:
+### 16. Azure: Terraform, managed identities, least privilege
 
-Incremental loading (Phase 3) means “only copy what changed since last time”. To test it, you need new changes to exist. Delta mode creates them.
-SCD2 (Phase 4) means “keep history when something changes”. E.g. a student lived in Ranchi, then moved to Patna, and we keep both. To test it, students must actually move. Delta mode makes that happen.
+**Decision:** All infrastructure is defined in Terraform. Services authenticate with managed identities, and each identity gets the narrowest role on the narrowest scope (for example Data Factory can read Key Vault secrets but not manage them). Unity Catalog reaches ADLS through an access connector registered as a storage credential.
+**Why:** No keys or passwords exist in code, configuration or Git. Everything can be created and destroyed on demand, which also keeps cost near zero.
+**Dev-only shortcuts, with the production alternative:**
 
-Say: “Delta mode simulates one day of activity: inserts, updates and soft deletes, all stamped with that day. It gives the incremental pipeline real changes to pick up, and gives SCD2 real history to track.”
+| In this project | In production |
+| --- | --- |
+| Data Factory has Contributor on the Databricks workspace | A Databricks service principal with only Can Manage Run on the job |
+| Key Vault purge protection off (fast teardown) | Purge protection on |
+| Secure cluster connectivity off (avoids an always-on NAT gateway) | On, with VNet injection |
+| Local Terraform state | Remote state in Azure Storage with locking |
+| Source Postgres on a laptop, files uploaded to landing | Azure Database for PostgreSQL with ADF incremental copy |
 
-# 4. Why COPY and streaming
+### 17. Orchestration: Data Factory triggers a Databricks job
 
-Normal insert, one row at a time: like posting 4 million letters, each in its own trip to the post office. It takes forever.
-COPY: you hand the post office one big sack with all 4 million letters. One trip.
+**Decision:** A Databricks job runs bronze → silver → gold as three serverless tasks from one parameterised notebook. A Data Factory pipeline triggers it through a Job activity (managed identity, one retry) on a daily schedule. ADF is connected to the repo via Git integration, and Terraform ignores that one setting (`lifecycle { ignore_changes }`) to avoid drift.
+**Why:** ADF is the standard Azure orchestrator; Databricks does the transformation. The GitHub authorisation step has to happen in the browser, so the Git setting is owned by the portal.
+**Known gap:** The pipeline references the job by ID, so a recreated job needs the ID updated. Defining the job in code is planned.
 
-Streaming instead of a list in memory: imagine filling a water tank. You could first collect all the water in buckets in your room (your computer’s memory), then pour it all in. With 4 million rows, your room floods: the Mac runs out of memory. Streaming is like connecting a pipe directly to the tank: water flows straight through, and your room stays dry.
+### 18. Continuous integration
 
-Say: “I used PostgreSQL’s COPY to bulk-load millions of rows in one command instead of row-by-row inserts, and streamed the rows instead of building them all in memory. That kept the load to about a minute and under 300 MB of memory.”
-
-# 5. Why separate subqueries, not one big join
-
-Imagine you want to count two things at a school: students without an email, and failed payments.
-
-Your big-join query was like making a giant table where every student is paired with every one of their payments, and every exam result. One student with 10 payments and 70 results becomes 700 rows. Now when you count, you’re counting copies, not students. The numbers are inflated, and the query is very slow. That’s called fan-out.
-
-Worse, the duplicate students had no payments, so they had nothing to pair with and disappeared from the table completely. Your duplicate check couldn’t find them.
-
-Separate subqueries are like asking separate, simple questions:
-
-go to the student list and count missing emails
-go to the payments list and count bad amounts
-
-# 6. What is the upper bound?
-
-The upper bound is “up to what time am I copying, tonight?”, decided before you start.
-
-Your code does it here:
-
-python
-upper_bound = conn.execute(select(func.max(table.c[control.watermark_column]))).scalar()
-
-In plain words: “find the newest updated_at in the table right now”. That timestamp is the upper bound.
-
-Why decide it first? Picture a shop closing time:
-
-At 9:00 pm, the shopkeeper says: “Today’s sales report covers everything up to 9:00.”
-A customer pays at 9:02, while the report is being written.
-That 9:02 sale isn’t in today’s report, and that’s fine. It’s in tomorrow’s report, because tomorrow covers “after 9:00”.
-
-Without a fixed closing time, the 9:02 sale might be half-counted, or counted today and tomorrow, or missed. Fixing the upper bound first means every row lands in exactly one batch. Then the watermark is set to that same upper bound, so tomorrow starts exactly where today ended.
-
-Say: “Before copying, I record the current maximum updated_at as the upper bound and copy only rows up to it. Rows that change during the copy fall after the bound and go into the next run, so nothing is lost or double-counted.”
-
-# 7. Crash after copying but before updating the watermark ⚠️ partly right
-
-Yes, it’s marked failed. But the important part is what happens next, which you just saw in Step 3.6:
-
-The watermark didn’t move (attendance stayed at 5 Oct).
-So the next run copies the same rows again: you saw 6,782 rows copied on the retry.
-Some rows end up in landing twice, and Silver removes the duplicates.
-
-Say: “The watermark only moves after a successful copy, so a crash leaves it unchanged. The next run re-copies the same rows. Nothing is lost; at most some rows arrive twice, and Silver deduplicates them by primary key.”
-
-# 8. Watermark vs CDC ❌ (this describes the watermark, not the comparison)
-
-Watermark (this project): every night you ask the table, “show me rows whose updated_at is newer than last time”.
-CDC (your banking project): Debezium reads the database’s own log of every change as it happens, like CCTV footage of everything that happened in the shop.
-
-What the watermark misses: hard deletes. If a row is truly deleted, it no longer exists, so “show me changed rows” can’t return it. CDC sees the delete in the log. That’s exactly why our source uses soft deletes (is_deleted): a “delete” becomes an update, which the watermark can see.
-
-Why use watermarks anyway? They’re simpler: no extra infrastructure like Kafka or Debezium. They’re the standard pattern in Azure Data Factory, and with soft deletes they’re good enough here.
-
-Say: “Watermarking queries for rows with a newer updated_at; CDC reads the database’s change log. Watermarks are simpler and standard in ADF, but they can’t see hard deletes, which is why the source uses soft deletes. My banking project used CDC; this one uses watermarks, so I can explain both and when to choose each.”
+**Decision:** GitHub Actions runs on every push: unit tests (Python 3.11, Java 17), Terraform `fmt` and `validate`, and an end-to-end run against a Postgres service at `--scale 0.1`, run twice, failing if any Gold or quarantine count changes on the second run.
+**Why:** The double run turns idempotency from a claim into a test. CI also caught a timezone dependency in the tests that only appeared on GitHub's UTC runners.
