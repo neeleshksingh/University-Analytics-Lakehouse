@@ -52,7 +52,7 @@
       "queryLines": [
         "SELECT roll_no, full_name, fee_name, term_name, due_date, outstanding, days_overdue, aging_bucket, student_status\n",
         "FROM workspace.uni_gold.mart_fee_aging\n",
-        "ORDER BY days_overdue DESC, outstanding DESC\n",
+        "ORDER BY days_overdue DESC, outstanding DESC, roll_no\n",
         "LIMIT 20"
       ]
     },
@@ -1811,7 +1811,7 @@
               "encodings": {
                 "text": {
                   "lines": [
-                    "**Checks:** SUM(outstanding) must equal the independent total from the Phase 4 check script on the same data · only the 61-90 and 90+ buckets fill."
+                    "**Checks:** SUM(outstanding) = invoice amounts minus successful payments, for invoices not marked paid or cancelled · only the 61-90 and 90+ buckets fill."
                   ],
                   "fields": []
                 }

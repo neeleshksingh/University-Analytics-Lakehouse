@@ -94,7 +94,7 @@ These numbers come from my dataset: the full seed plus five simulated days (data
 | fact_exam_result | 230,393 |
 | fact_payment | 92,274 |
 | fact_fee_invoice | 87,796 |
-| dim_student | 5,717 |
+| dim_student (current versions) | 5,717 |
 | mart_attendance_eligibility | 121,275 |
 | mart_fee_aging | 9,891 |
 | mart_course_results | 1,915 |
@@ -267,4 +267,4 @@ More detail: [`docs/decisions.md`](docs/decisions.md)
 
 ## Cost
 
-Built on the Azure free trial credit. Resources are created with `terraform apply` and removed with `terraform destroy`. With the NAT gateway avoided, idle cost is a few rupees a day; a full pipeline run is about 12 minutes on serverless compute.
+Built on the Azure free trial credit. Resources are created with `terraform apply` and removed with `terraform destroy`. With the NAT gateway avoided, idle cost is a few rupees a day; a full pipeline run is about 9 minutes on serverless compute.
