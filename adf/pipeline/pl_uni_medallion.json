@@ -42,7 +42,7 @@
 				"userProperties": [],
 				"typeProperties": {
 					"expression": {
-						"value": "@equals(length(coalesce(activity('find_job').output?.jobs, createArray())), 1)",
+						"value": "@equals(length(coalesce(activity('find_job').output?.jobs, json('[]'))), 1)",
 						"type": "Expression"
 					},
 					"ifFalseActivities": [
@@ -53,7 +53,7 @@
 							"userProperties": [],
 							"typeProperties": {
 								"message": {
-									"value": "@concat('Expected exactly one Databricks job named ', pipeline().parameters.job_name, ', found ', string(length(coalesce(activity('find_job').output?.jobs, createArray()))), '. Deploy it with: databricks bundle deploy -t azure')",
+									"value": "@concat('Expected exactly one Databricks job named ', pipeline().parameters.job_name, ', found ', string(length(coalesce(activity('find_job').output?.jobs, json('[]')))), '. Deploy it with: databricks bundle deploy -t azure')",
 									"type": "Expression"
 								},
 								"errorCode": "JobNotFound"
