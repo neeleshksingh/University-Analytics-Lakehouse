@@ -148,11 +148,21 @@ Databricks → storage credential → access connector (managed identity) → RB
 - Catalog `uni` with schemas `uni_bronze`, `uni_silver`, `uni_gold` and `uni_ops`, each with its managed location in its own container, plus `uni_raw`, which holds the landing volume
 - An external volume `uni.uni_raw.landing` over the landing container, so the same `/Volumes/...` path works on both platforms
 
+<img src="docs/images/unity-catalog-schemas.png" alt="Unity Catalog: catalog uni and its schemas" width="480">
+
 ### Orchestration
 
 - **Databricks job** `uni-medallion`: three serverless tasks (bronze → silver → gold) from one notebook, using `layer` and `catalog` parameters. It is defined as code in a **Databricks Asset Bundle** (`databricks.yml`), which deploys the job together with the code it runs.
 - **ADF pipeline** `pl_uni_medallion`: a **Web activity** looks up the job ID by name through the Databricks Jobs API, a check fails the run unless exactly one job matches, and a Databricks **Job activity** runs it. Both calls use ADF's managed identity, and the Job activity retries once. No job ID is hard-coded. A **daily 06:00 IST schedule trigger** (`tr_daily_0600`) exists but is **paused to save credit**, so the pipeline runs on demand.
 - ADF is connected to this repo via **Git integration**, so the pipeline, trigger and linked service are versioned in `adf/`.
+
+**ADF pipeline:** look up the job by name, check exactly one matches, run it.
+
+![ADF pipeline: find_job, check_one_job, run_uni_medallion](docs/images/adf-pipeline.png)
+
+**A run triggered from ADF**, and the Databricks job it started (running the bundle-deployed notebook):
+
+![ADF activity runs](docs/images/adf-run-success.png)
 
 ![Azure job run](docs/images/azure-job-run-success.png)
 
