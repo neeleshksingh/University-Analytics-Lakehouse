@@ -184,6 +184,43 @@ def test_migrate_dim_student_in_place_without_false_versions(spark, tmp_path, mo
     assert rows[0]["is_current"] is True
 
 
+def test_upgrade_from_closed_deleted_student_does_not_overlap(spark, tmp_path, monkeypatch):
+    monkeypatch.setattr(storage, "LAKE_ROOT", str(tmp_path))
+    deleted_at = datetime(2026, 3, 15, 16, 30)
+
+    # Simulate pre-upgrade state: Silver has a deleted student, and legacy dim_student closed their row
+    silver_rows = spark.createDataFrame([
+        (1, "R1", "Asha", "Roy", "F", 2024, 10, "Ranchi", "Jharkhand", "active", deleted_at, True),
+    ], STUDENT)
+    storage.write(silver_rows, "silver", "student", mode="overwrite")
+
+    legacy_cols = [c for c in gold.STUDENT_COLUMNS if c != "is_deleted"]
+    closed_legacy = (
+        gold.with_scd_columns(
+            gold.student_snapshot(spark)
+            .withColumn("is_deleted", F.lit(False))
+            .withColumn("valid_from", F.lit("1900-01-01").cast("timestamp"))
+        )
+        .withColumn("valid_to", F.lit(deleted_at))
+        .withColumn("is_current", F.lit(False))
+        .select(legacy_cols)
+    )
+    storage.write(closed_legacy, "gold", "dim_student")
+
+    # Upgrading must start the new deleted version at deleted_at (not 1900-01-01), avoiding overlap
+    gold.build_dim_student(spark)
+    versions = (storage.read(spark, "gold", "dim_student")
+                .filter("student_id = 1").orderBy("valid_from").collect())
+    assert [(r["valid_from"], r["valid_to"], r["is_current"], r["is_deleted"]) for r in versions] == [
+        (datetime(1900, 1, 1), deleted_at, False, False),
+        (deleted_at, datetime(9999, 12, 31), True, True),
+    ]
+
+    # Pre-deletion attendance joins to exactly ONE version (not counted twice)
+    att = spark.createDataFrame([(1, datetime(2026, 2, 10, 9, 0))], "student_id int, marked_at timestamp")
+    assert gold.attach_student_sk(spark, att, "marked_at").count() == 1
+
+
 def test_marts_share_data_as_of_from_event_facts_only(spark, tmp_path, monkeypatch):
     monkeypatch.setattr(storage, "LAKE_ROOT", str(tmp_path))
 

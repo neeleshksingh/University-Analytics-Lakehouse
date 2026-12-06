@@ -1,3 +1,10 @@
+import os
+import time
+
+os.environ["TZ"] = "Asia/Kolkata"
+if hasattr(time, "tzset"):
+    time.tzset()
+
 import pytest
 
 from src.lakehouse.spark import get_spark

@@ -166,7 +166,8 @@ def build_dim_student(spark):
 
     migrate_dim_student(spark)
 
-    current = (gold(spark, "dim_student")
+    dim = gold(spark, "dim_student")
+    current = (dim
                .filter("is_current")
                .select("student_id", F.col("row_hash").alias("old_hash")))
 
@@ -174,8 +175,12 @@ def build_dim_student(spark):
                .filter(F.col("row_hash") != F.col("old_hash"))
                .drop("old_hash"))
 
+    prior = dim.groupBy("student_id").agg(F.max("valid_to").alias("last_valid_to"))
     new = (incoming.join(current, on="student_id", how="left_anti")
-           .withColumn("valid_from", F.lit("1900-01-01").cast("timestamp")))
+           .join(prior, on="student_id", how="left")
+           .withColumn("valid_from",
+               F.coalesce(F.col("last_valid_to"), F.lit("1900-01-01").cast("timestamp")))
+           .drop("last_valid_to"))
 
     no_key = F.lit(None).cast("int")
     staged = with_scd_columns(
