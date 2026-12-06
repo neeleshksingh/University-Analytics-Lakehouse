@@ -71,3 +71,6 @@ override.tf.json
 *.tfstate
 *.tfstate.backup
 *.tfvars.DS_Store
+
+
+for_my_refernce.txt
