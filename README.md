@@ -150,8 +150,8 @@ Databricks → storage credential → access connector (managed identity) → RB
 
 ### Orchestration
 
-- **Databricks job** `uni-medallion`: three serverless tasks (bronze → silver → gold) from one notebook, using `layer` and `catalog` parameters.
-- **ADF pipeline** `pl_uni_medallion`: a Databricks **Job activity** authenticated with ADF's managed identity, with one retry. A **daily 06:00 IST schedule trigger** (`tr_daily_0600`) exists but is **paused to save credit**, so the pipeline runs on demand.
+- **Databricks job** `uni-medallion`: three serverless tasks (bronze → silver → gold) from one notebook, using `layer` and `catalog` parameters. It is defined as code in a **Databricks Asset Bundle** (`databricks.yml`), which deploys the job together with the code it runs.
+- **ADF pipeline** `pl_uni_medallion`: a **Web activity** looks up the job ID by name through the Databricks Jobs API, a check fails the run unless exactly one job matches, and a Databricks **Job activity** runs it. Both calls use ADF's managed identity, and the Job activity retries once. No job ID is hard-coded. A **daily 06:00 IST schedule trigger** (`tr_daily_0600`) exists but is **paused to save credit**, so the pipeline runs on demand.
 - ADF is connected to this repo via **Git integration**, so the pipeline, trigger and linked service are versioned in `adf/`.
 
 ![Azure job run](docs/images/azure-job-run-success.png)
@@ -197,9 +197,13 @@ terraform -chdir=infra apply
 # upload extracted files to the landing container
 az storage blob upload-batch --account-name <storage_account> \
   --destination landing --source lake/landing --pattern "*.parquet" --auth-mode login
+
+# deploy the Databricks job and its code (uses your az login)
+databricks bundle validate -t azure
+databricks bundle deploy -t azure
 ```
 
-Then, in Databricks: create the storage credential from the access connector, run the Unity Catalog SQL (external locations, catalog, schemas, volume), create the job with `catalog = uni`, and import the ADF pipeline from `adf/`.
+Before the first deploy, in Databricks: create the storage credential from the access connector and run the Unity Catalog SQL (external locations, catalog, schemas, volume). After deploying, publish the ADF pipeline from `adf/` in ADF Studio.
 
 Tear down with `terraform -chdir=infra destroy`.
 
@@ -223,7 +227,6 @@ More detail: [`docs/decisions.md`](docs/decisions.md)
 
 - Attendance that arrives more than a day before its class registration stays quarantined (re-checking quarantine on later runs is planned).
 - Partly paid invoices whose payment rows were quarantined can show a higher outstanding amount (flagging them is planned).
-- The ADF pipeline references the Databricks job by ID; a recreated job needs the ID updated (defining the job in code is planned).
 - Rows committed more than a day late, beyond the watermark lookback, are not extracted.
 
 ---
@@ -232,6 +235,7 @@ More detail: [`docs/decisions.md`](docs/decisions.md)
 
 ```
 ├── adf/                 # Data Factory pipeline, trigger, linked service (ADF Git integration)
+├── databricks.yml       # Databricks Asset Bundle: the uni-medallion job, deployed with its code
 ├── dashboard/           # Databricks dashboards as code (Free Edition + Azure)
 ├── docs/                # Decisions and screenshots
 ├── infra/               # Terraform: 18 Azure resources

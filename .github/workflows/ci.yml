@@ -42,6 +42,22 @@ jobs:
       - name: Validate configuration
         run: terraform -chdir=infra validate
 
+  bundle:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: databricks/setup-cli@v1.30.0
+
+      # Offline check: no workspace credentials needed in CI
+      - name: Check databricks.yml against the bundle schema
+        run: |
+          databricks bundle schema > "$RUNNER_TEMP/bundle_schema.json"
+          pipx run check-jsonschema==0.40.0 --schemafile "$RUNNER_TEMP/bundle_schema.json" databricks.yml
+
+      - name: Check ADF JSON files parse
+        run: for f in adf/*/*.json; do python3 -m json.tool "$f" > /dev/null || exit 1; done
+
   e2e:
     runs-on: ubuntu-latest
     services:

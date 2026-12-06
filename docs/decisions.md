@@ -119,11 +119,13 @@ Each entry records a decision, why it was made, and what it costs. They are grou
 
 ### 17. Orchestration: Data Factory triggers a Databricks job
 
-**Decision:** A Databricks job runs bronze → silver → gold as three serverless tasks from one parameterised notebook. A Data Factory pipeline triggers it through a Job activity (managed identity, one retry) on a daily schedule. ADF is connected to the repo via Git integration, and Terraform ignores that one setting (`lifecycle { ignore_changes }`) to avoid drift.
+**Decision:** A Databricks job runs bronze → silver → gold as three serverless tasks from one parameterised notebook. The job is defined in a Databricks Asset Bundle (`databricks.yml`), while Terraform keeps the platform. A Data Factory pipeline triggers it on a daily schedule: a Web activity looks up the job ID by name through the Jobs API, a check fails the run unless exactly one job matches, and a Job activity runs it (managed identity throughout, one retry). ADF is connected to the repo via Git integration, and Terraform ignores that one setting (`lifecycle { ignore_changes }`) to avoid drift.
 **Why:** ADF is the standard Azure orchestrator; Databricks does the transformation. The GitHub authorisation step has to happen in the browser, so the Git setting is owned by the portal. The daily schedule is currently paused to save credit, so the pipeline runs on demand.
-**Known gap:** The pipeline references the job by ID, so a recreated job needs the ID updated. Defining the job in code is planned.
+**Why a bundle, not Terraform, for the job:** The bundle deploys the job and the code it runs as one unit. Before, the job ran a workspace folder that had to be pulled by hand, and Azure twice ran outdated code. The bundle also keeps its own state in the workspace, so it adds nothing to the local Terraform state, and it avoids configuring Terraform's Databricks provider from a workspace created in the same apply.
+**Why look up the job by name:** ADF is in Git mode, so publishing from `adf/` overwrites the live factory, and a Terraform-set global parameter would be wiped. A name lookup at run time needs no syncing: a redeployed or recreated job is found automatically.
+**Trade-off:** The job name `uni-medallion` is now a contract between the bundle and ADF, and renaming it breaks the pipeline, which then fails with a clear error. Creating a Databricks service principal for ADF with only Can Manage Run would still need Terraform.
 
 ### 18. Continuous integration
 
-**Decision:** GitHub Actions runs on every push: unit tests (Python 3.11, Java 17), Terraform `fmt` and `validate`, and an end-to-end run against a Postgres service at `--scale 0.1`, run twice, failing if any Gold or quarantine count changes on the second run.
+**Decision:** GitHub Actions runs on every push: unit tests (Python 3.11, Java 17), Terraform `fmt` and `validate`, an offline check of `databricks.yml` against the bundle schema plus a parse check of the ADF JSON, and an end-to-end run against a Postgres service at `--scale 0.1`, run twice, failing if any Gold or quarantine count changes on the second run.
 **Why:** The double run turns idempotency from a claim into a test. CI also caught a timezone dependency in the tests that only appeared on GitHub's UTC runners.
